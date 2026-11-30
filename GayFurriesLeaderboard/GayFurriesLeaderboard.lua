@@ -103,6 +103,10 @@ local function SyncKills(zoneChange)
     local api = ApiLifetimeKills()
     if c.killsV ~= KILLS_VERSION then -- one-time seed: keep every kill made before the switch
         local logMode = db.source == "log" or not api
+        -- GFoA fix: a 0 here is usually a bad read (honor stats load late). Seeding on it set apiSeen = 0, so the next
+        -- real reading was added on top of the kept kills (doubling a 1.8.3 total). Wait for a real number; a
+        -- character with truly 0 kills seeds on its first kill instead.
+        if api == 0 and not logMode then wasBG = nowBG; return end
         local old -- the number this week's base was measured against
         if c.killsV == 2 then
             old = logMode and (c.logWorld or 0) or (c.worldKills or 0)
@@ -135,7 +139,11 @@ local function CurrentKills()
     local c = Char() -- GFoA: per character
     if c.killsV ~= KILLS_VERSION then -- not seeded yet (first seconds after login): the old lifetime count
         if db.source == "log" then return c.logKills or 0 end
-        return ApiLifetimeKills() or c.logKills or 0
+        local api = ApiLifetimeKills()
+        if not api then return c.logKills or 0 end
+        -- GFoA fix: while waiting out a bad 0 read, a 1.8.3 character shows its saved count, not 0
+        if c.killsV == 2 then return math.max(api, c.worldKills or 0) end
+        return api
     end
     if db.source == "log" or not ApiLifetimeKills() then
         return c.logWorld or 0
@@ -507,7 +515,9 @@ end
 local function OnAddonMessage(prefix, text, channel, sender)
     if prefix ~= PREFIX or channel ~= "GUILD" then return end
     local name = Ambiguate(sender, "short")
-    if name == MyName() then return end
+    -- GFoA fix: guild addon messages come back to the sender. If the sender is given as the first name only, the old
+    -- full-name check let our own broadcast in as a second entry ("Sephya" next to "Sephya Moon").
+    if name == MyName() or name == UnitName("player") then return end
 
     if text == "REQ" then
         -- stagger replies so the whole guild doesn't answer at once

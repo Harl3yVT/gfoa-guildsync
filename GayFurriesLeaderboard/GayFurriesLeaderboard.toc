@@ -2,7 +2,7 @@
 ## Title: Gay Furries of Azeroth Leaderboard
 ## Notes: Gay Furries of Azeroth guild leaderboards: PvP kills (battlegrounds no longer count), deaths, gold, duels and deathrolls. Every member needs the addon.
 ## Author: Sephya
-## Version: 0.2.1
+## Version: 0.2.2
 ## SavedVariables: GayFurriesLeaderboardDB
 
 GayFurriesLeaderboard.lua
