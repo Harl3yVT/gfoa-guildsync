@@ -99,6 +99,17 @@ local function newWorld(opts)
   G.GetUnitName = function(u) if u == "player" then return W.me elseif u == "NPC" then return W.npc end end
   G.UnitClass = function(u) if u == "player" then return "Hunter", W.class end end
   G.GetMoney = function() return W.money end
+  -- units other than the player: W.units[unit] = { level, dead, enemy, guid } (World PvP level rule)
+  W.units = {}
+  G.UnitLevel = function(u)
+    if u == "player" then return W.level or 60 end
+    return W.units[u] and W.units[u].level
+  end
+  G.UnitExists = function(u) return W.units[u] ~= nil end
+  G.UnitIsPlayer = function(u) return W.units[u] ~= nil end
+  G.UnitIsEnemy = function(_, u) return W.units[u] ~= nil and W.units[u].enemy ~= false end
+  G.UnitIsDeadOrGhost = function(u) return W.units[u] ~= nil and W.units[u].dead == true end
+  G.UnitGUID = function(u) return W.units[u] and W.units[u].guid end
   if not opts.noApi then G.GetPVPLifetimeStats = function() return W.hk, 0, 0 end end
   G.IsInInstance = function() return W.instance ~= nil, W.instance or "none" end -- W.instance = "pvp" in a BG
   G.GetNumGuildMembers = function() return #W.roster end
@@ -125,6 +136,7 @@ local function newWorld(opts)
   G.ERR_TRADE_COMPLETE = "Trade complete."
   G.ERR_TRADE_CANCELLED = "Trade cancelled."
   G.GayFurriesLeaderboardDB = opts.db
+  G._G = G -- /gpvp debug prints through _G.print
   setmetatable(G, { __index = base })
   W.G = G
 
@@ -163,12 +175,34 @@ local function newWorld(opts)
   function W.db() return G.GayFurriesLeaderboardDB end
   function W.mine() return W.db().members[W.me] end
   function W.char() return (W.db().chars or {})[W.me] end -- GFoA: per-character counters
-  function W.stats() -- stats messages sent (not REQ / D: / R:)
+  function W.stats() -- stats messages sent (the kills:weekly:week:... line; not REQ / O: / W: / D: / R:)
     local out = {}
     for _, s in ipairs(W.sent) do
-      if s.text ~= "REQ" and not s.text:find("^[DR]:") then out[#out + 1] = s.text end
+      if s.text:find("^%d") then out[#out + 1] = s.text end
     end
     return out
+  end
+  -- an enemy player at `level` dies as our target (seen by the addon), then the API count gains a kill
+  function W.killEnemy(level, guid)
+    W.units.target = { level = level, dead = false, guid = guid or ("Player-" .. tostring(W.clock)) }
+    W.fire("PLAYER_TARGET_CHANGED")
+    W.units.target.dead = true
+    W.fire("UNIT_HEALTH", "target")
+    W.hk = W.hk + 1
+    W.fire("PLAYER_PVP_KILLS_CHANGED")
+  end
+  -- a finished trade: our money moves by what we got minus what we gave
+  function W.trade(partner, give, get, opts)
+    opts = opts or {}
+    W.npc = partner; W.tradeGive, W.tradeGet = give or 0, get or 0
+    W.fire("TRADE_SHOW")
+    W.fire("TRADE_MONEY_CHANGED")
+    if opts.accept then W.fire("TRADE_ACCEPT_UPDATE", 1, 1) end
+    if not opts.cancel then W.money = W.money + (get or 0) - (give or 0) end
+    W.tradeGive, W.tradeGet = 0, 0 -- the window's numbers read 0 once it closes
+    if opts.cancel then W.sys("Trade cancelled.") elseif not opts.noCompleteLine then W.sys("Trade complete.") end
+    W.fire("TRADE_CLOSED")
+    W.advance(4)
   end
   function W.sentWith(prefix)
     local out = {}
@@ -207,12 +241,12 @@ do
   W.advance(1); W.fire("PLAYER_ENTERING_WORLD", false, false)
   W.advance(1); W.fire("PLAYER_ENTERING_WORLD", false, true)
   W.advance(10)
-  eq("tickers created once (no stacking)", W.tickers, 2)
+  eq("tickers created once (no stacking)", W.tickers, 3)
   eq("one broadcast at ready", #W.stats(), 1)
   eq("one REQ at ready", #W.sentWith("REQ"), 1)
   W.fire("PLAYER_ENTERING_WORLD", false, false)
   W.advance(10)
-  eq("later PLAYER_ENTERING_WORLD adds no tickers", W.tickers, 2)
+  eq("later PLAYER_ENTERING_WORLD adds no tickers", W.tickers, 3)
   eq("roster asked when Guild Sync is not loaded", W.rosterRequests, 1)
   W.sent = {}
   W.advance(300)
@@ -276,42 +310,105 @@ do -- week id uses GetServerTime; `updated` uses time() (local clock)
 end
 
 ---------------------------------------------------------------------------------------------------
--- PvP kills
+-- PvP kills (0.4.0): total / weekly = All Kills (the API lifetime count, BGs included); ow / owWeekly = World PvP
+-- (open world only, started at 0 in 0.4.0), sent on the W: line
 ---------------------------------------------------------------------------------------------------
 do
   local W = newWorld({ hk = 100 })
   W.login()
-  eq("total: world kills since the update, not the API lifetime count", W.mine().total, 0)
-  eq("weekly starts at 0", W.mine().weekly, 0)
+  local wk = weekOf(W.server())
+  eq("All Kills total: the API lifetime count", W.mine().total, 100)
+  eq("All Kills weekly starts at 0", W.mine().weekly, 0)
+  eq("World PvP starts at 0", W.mine().ow, 0)
+  eq("World PvP weekly starts at 0", W.mine().owWeekly, 0)
   W.hk = 105
   W.fire("PLAYER_PVP_KILLS_CHANGED"); W.advance(11)
-  eq("weekly counts new kills", W.mine().weekly, 5)
+  eq("All Kills weekly counts new kills", W.mine().weekly, 5)
+  eq("World PvP counts world kills", W.mine().ow, 5)
   local s = W.stats()
   eq("one throttled broadcast", #s, 1)
-  eq("broadcast format", s[1], string.format("5:5:%d:HUNTER:0:0:123456", weekOf(W.server())))
+  eq("broadcast format (All Kills in the old fields)", s[1], string.format("105:5:%d:HUNTER:0:0:123456", wk))
+  eq("World PvP line", W.sentWith("W:")[1], string.format("W:5:5:%d", wk))
   -- the API count drops (bad read / another character on the account) and comes back
   W.hk = 0
   W.fire("PLAYER_PVP_KILLS_CHANGED"); W.advance(11)
   eq("a lower API read is ignored", W.mine().weekly, 5)
+  eq("a lower API read is ignored (World PvP)", W.mine().ow, 5)
   W.hk = 106
   W.fire("PLAYER_PVP_KILLS_CHANGED"); W.advance(11)
   eq("weekly not inflated after the count comes back", W.mine().weekly, 6)
+  eq("World PvP not inflated after the count comes back", W.mine().ow, 6)
   -- new week re-baselines
   W.setServer(W.server() + 7 * 86400)
   W.fire("PLAYER_MONEY"); W.advance(11)
   eq("new week: weekly back to 0", W.mine().weekly, 0)
-  eq("new week: total kept", W.mine().total, 6)
+  eq("new week: World PvP weekly back to 0", W.mine().owWeekly, 0)
+  eq("new week: total kept", W.mine().total, 106)
+  eq("new week: World PvP total kept", W.mine().ow, 6)
 end
 
-do -- no API: honor-kill chat line fallback
+do -- World PvP level rule: kills on players 10+ levels below don't count; All Kills counts them
+  local W = newWorld({ hk = 100 })
+  W.level = 60
+  W.login()
+  W.killEnemy(60); W.advance(11)
+  eq("same-level kill counts", W.mine().ow, 1)
+  W.killEnemy(51); W.advance(11)
+  eq("9 levels below counts", W.mine().ow, 2)
+  W.killEnemy(50); W.advance(11)
+  eq("10 levels below does not count", W.mine().ow, 2)
+  eq("... but All Kills has it", W.mine().total, 103)
+  W.killEnemy(-1); W.advance(11)
+  eq("skull level (far above) counts", W.mine().ow, 3)
+  W.hk = W.hk + 1; W.fire("PLAYER_PVP_KILLS_CHANGED"); W.advance(11)
+  eq("a kill with no death seen counts", W.mine().ow, 4)
+  -- a low-level death seen long before a kill is not matched to it
+  W.units.target = { level = 20, dead = true, guid = "Player-old" }
+  W.fire("UNIT_HEALTH", "target")
+  W.advance(40)
+  W.hk = W.hk + 1; W.fire("PLAYER_PVP_KILLS_CHANGED"); W.advance(11)
+  eq("a death seen over 30 s before the kill is not used", W.mine().ow, 5)
+  -- the same death seen twice (target, then nameplate) is one death
+  W.units.target = { level = 20, dead = true, guid = "Player-low" }
+  W.units.nameplate1 = W.units.target
+  W.fire("UNIT_HEALTH", "target"); W.fire("UNIT_HEALTH", "nameplate1")
+  W.hk = W.hk + 2; W.fire("PLAYER_PVP_KILLS_CHANGED"); W.advance(11)
+  eq("one low death skips one of two kills", W.mine().ow, 6)
+  -- friendly players dying don't count as victims
+  W.units.nameplate1 = nil
+  W.units.target = { level = 20, dead = true, enemy = false, guid = "Player-friend" }
+  W.fire("UNIT_HEALTH", "target")
+  W.hk = W.hk + 1; W.fire("PLAYER_PVP_KILLS_CHANGED"); W.advance(11)
+  eq("a friendly death is not a victim", W.mine().ow, 7)
+end
+
+do -- upgrade from 0.3.5: World PvP restarts at 0, All Kills is the lifetime count
+  local db = { migratedChars = true, members = {}, chars = { ["Sephya Moon"] = {
+    killsV = 3, worldKills = 51, apiSeen = 51, weekId = weekOf(TUE_1500 + 86400), weekBase = 25, deaths = 3,
+    dWeekBase = 1 } } }
+  local W = newWorld({ db = db, hk = 51 })
+  W.login()
+  eq("upgrade: World PvP starts at 0", W.mine().ow, 0)
+  eq("upgrade: World PvP weekly starts at 0", W.mine().owWeekly, 0)
+  eq("upgrade: All Kills = lifetime", W.mine().total, 51)
+  eq("upgrade: old world counter left in place", W.char().worldKills, 51)
+  eq("upgrade: deaths untouched", W.mine().dTotal, 3)
+  W.hk = 53; W.fire("PLAYER_PVP_KILLS_CHANGED"); W.advance(11)
+  eq("upgrade: World PvP counts from here", W.mine().ow, 2)
+  local W2 = newWorld({ db = db, hk = 53 })
+  W2.login()
+  eq("upgrade happens once (relog keeps World PvP)", W2.mine().ow, 2)
+end
+
+do -- no API: the honor-kill chat line never reaches addons on Forever, so the boards stay at 0
   local W = newWorld({ noApi = true })
   W.login()
-  eq("no API: total from log", W.mine().total, 0)
+  eq("no API: All Kills 0", W.mine().total, 0)
+  eq("no API: World PvP 0", W.mine().ow, 0)
   W.fire("CHAT_MSG_COMBAT_HONOR_GAIN", "Grunt Zog dies, honorable kill Rank: Scout (Estimated Honor Points: 12)")
   W.fire("CHAT_MSG_COMBAT_HONOR_GAIN", "Grunt Zog dies, honorable kill Rank: Scout (Estimated Honor Points: 0)")
   W.advance(11)
   eq("honor kill lines counted", W.char().logKills, 2)
-  eq("weekly from log", W.mine().weekly, 2)
   W.fire("CHAT_MSG_COMBAT_HONOR_GAIN", "Peasant Tom dies, dishonorable kill.")
   W.advance(11)
   eq("dishonorable kill not counted", W.char().logKills, 2)
@@ -320,20 +417,17 @@ do -- no API: honor-kill chat line fallback
   eq("bonus honor line not counted", W.char().logKills, 2)
 end
 
-do -- source switch
+do -- /gpvp source is gone: the boards always use the API count
   local W = newWorld({ hk = 400 })
   W.login()
   W.fire("CHAT_MSG_COMBAT_HONOR_GAIN", "Grunt Zog dies, honorable kill Rank: Scout (Estimated Honor Points: 12)")
   W.hk = 401
   W.advance(11)
-  eq("api mode ignores log count for total", W.mine().total, 1)
+  eq("api count used for total", W.mine().total, 401)
   eq("log counted in background", W.char().logKills, 1)
   W.slash("source log")
-  eq("source log: total is log count", W.mine().total, 1)
-  eq("source log: weekly re-baselined", W.mine().weekly, 0)
-  W.slash("source api")
-  eq("source api: back to API world kills", W.mine().total, 1)
-  eq("source api: weekly re-baselined", W.mine().weekly, 0)
+  eq("source log: ignored, stays api", W.db().source, "api")
+  eq("source log: World PvP unchanged", W.mine().ow, 1)
 end
 
 ---------------------------------------------------------------------------------------------------
@@ -376,6 +470,7 @@ local function as(opts, extra) -- newWorld options for one character on a shared
   return o
 end
 local ROW_KEYS = "class,dTotal,dWeekly,gold,total,updated,week,weekly"
+local OWN_ROW_KEYS = "class,dTotal,dWeekly,gold,ow,owWeek,owWeekly,total,updated,week,weekly" -- + World PvP (0.4.0)
 local function rowKeys(m)
   local ks = {}
   for k in pairs(m) do ks[#ks + 1] = k end
@@ -401,12 +496,14 @@ do -- main and alt on one account: deaths and weekly kills stay separate, switch
   local B = newWorld(as(ALT, { db = shared, hk = 10 }))
   B.login()
   eq("alt starts at 0 weekly kills", B.mine().weekly, 0)
-  eq("alt total is its own world kills", B.mine().total, 0)
+  eq("alt total is its own lifetime count", B.mine().total, 10)
+  eq("alt World PvP starts at 0", B.mine().ow, 0)
   B.fire("PLAYER_DEAD"); B.fire("PLAYER_DEAD")
   B.hk = 13; B.fire("PLAYER_PVP_KILLS_CHANGED"); B.advance(11)
   eq("alt deaths on the alt", B.mine().dTotal, 2)
   eq("alt weekly deaths", B.mine().dWeekly, 2)
   eq("alt weekly kills", B.mine().weekly, 3)
+  eq("alt World PvP kills", B.mine().ow, 3)
   local A2 = newWorld({ db = shared, hk = 505 })
   A2.login()
   eq("main weekly kills unchanged by the alt", A2.mine().weekly, 5)
@@ -447,7 +544,7 @@ do -- migration: the first character after the update takes the old account-wide
   B.login()
   eq("second character starts fresh: deaths", B.mine().dTotal, 0)
   eq("second character starts fresh: weekly kills", B.mine().weekly, 0)
-  eq("second character: own API baseline", B.char().apiSeen, 40)
+  eq("second character: own API baseline", B.char().owSeen, 40)
   eq("second character: no log kills inherited", B.char().logKills, nil)
   B.fire("PLAYER_DEAD"); B.advance(11)
   eq("old top-level deaths no longer counted into", shared.deaths, 7)
@@ -517,22 +614,6 @@ do -- /gpvp reset only re-bases the character that typed it
   eq("main's weekly deaths survive the alt's reset", A2.mine().dWeekly, 2)
 end
 
-do -- /gpvp source is account-wide: another character re-bases its kills on its next login
-  local shared = {}
-  local B = newWorld(as(ALT, { db = shared, hk = 50 }))
-  B.login()
-  local A = newWorld({ db = shared, hk = 100 })
-  A.login()
-  A.slash("source log")
-  eq("source switched for the account", shared.source, "log")
-  local B2 = newWorld(as(ALT, { db = shared, hk = 50 }))
-  B2.login()
-  eq("alt total from its log count", B2.mine().total, 0)
-  B2.fire("CHAT_MSG_COMBAT_HONOR_GAIN", "Grunt Zog dies, honorable kill Rank: Scout (Estimated Honor Points: 12)")
-  B2.advance(11)
-  eq("alt weekly kills count from a log base (not the API base of 50)", B2.mine().weekly, 1)
-end
-
 do -- the shared board keeps its shape for Guild Sync, the uploader and the bot
   local shared = oldDb()
   local A = newWorld({ db = shared, hk = 100 })
@@ -540,12 +621,12 @@ do -- the shared board keeps its shape for Guild Sync, the uploader and the bot
   local B = newWorld(as(ALT, { db = shared, hk = 40 }))
   B.login()
   B.addon(string.format("50:7:%d:WARRIOR:12:3:990000", WK), "Bob Smith")
-  eq("main row keys unchanged", rowKeys(shared.members["Sephya Moon"]), ROW_KEYS)
-  eq("alt row keys unchanged", rowKeys(shared.members["Alty Moon"]), ROW_KEYS)
+  eq("main row keys: old ones kept, World PvP added", rowKeys(shared.members["Sephya Moon"]), OWN_ROW_KEYS)
+  eq("alt row keys: old ones kept, World PvP added", rowKeys(shared.members["Alty Moon"]), OWN_ROW_KEYS)
   eq("guildmate row keys unchanged", rowKeys(shared.members["Bob Smith"]), ROW_KEYS)
   eq("no stray rows (members = main, alt, Bob)", (function() local n = 0; for _ in pairs(shared.members) do n = n + 1 end; return n end)(), 3)
   B.fire("PLAYER_DEAD"); B.advance(11)
-  eq("alt broadcast carries the alt's own counts", B.stats()[1], string.format("0:0:%d:HUNTER:1:1:123456", WK))
+  eq("alt broadcast carries the alt's own counts", B.stats()[1], string.format("40:0:%d:HUNTER:1:1:123456", WK))
 end
 
 ---------------------------------------------------------------------------------------------------
@@ -594,7 +675,18 @@ do
   W.addon(string.format("9:1:%d:MAGE:1:1:-1", wk), "Dan Ivy")
   eq("hidden gold -1 stored", W.db().members["Dan Ivy"].gold, -1)
   W.addon("1:1:1:MAGE", "Sephya Moon")
-  eq("own echo ignored", W.mine().total, 0)
+  eq("own echo ignored", W.mine().class, "HUNTER")
+  -- World PvP line from a 0.4.0 guildmate, kept when their stats line comes in after it
+  W.addon(string.format("W:3:2:%d", wk), "Bob Smith")
+  eq("W: line stored", W.db().members["Bob Smith"].ow, 3)
+  eq("W: weekly stored", W.db().members["Bob Smith"].owWeekly, 2)
+  W.addon(string.format("51:7:%d:WARRIOR:12:3:990000", wk), "Bob Smith")
+  eq("stats line keeps World PvP", W.db().members["Bob Smith"].ow, 3)
+  eq("stats line updates the total", W.db().members["Bob Smith"].total, 51)
+  W.addon(string.format("W:4:1:%d", wk), "New Person")
+  eq("W: line before any stats line makes a row", W.db().members["New Person"].ow, 4)
+  W.addon("W:x:1:1", "Bob Smith")
+  eq("bad W: line ignored", W.db().members["Bob Smith"].ow, 3)
   W.addon("garbage", "Bob Smith")
   W.addon(string.format("1:1:%d:MAGE", wk), "Evil Eve", "WHISPER")
   eq("non-GUILD channel ignored", W.db().members["Evil Eve"], nil)
@@ -738,42 +830,72 @@ do -- rolls before the roster is known are dropped
   eq("no roster: not recorded", #rolls(W), 0)
 end
 
-do -- bets from the trade window
+do -- bets from the trade (0.4.0: from our money before / after the trade, not only "both accepted")
   local W = newWorld()
   W.login()
   W.roll("Sephya Moon", 500, 1000); W.roll("Bob Smith", 1, 500)
   W.advance(20)
   W.sent = {}
-  W.npc = "Bob Smith"; W.tradeGet = 50000
-  W.fire("TRADE_SHOW")
-  W.fire("TRADE_ACCEPT_UPDATE", 1, 0)
-  W.fire("TRADE_ACCEPT_UPDATE", 1, 1)
-  W.sys("Trade complete.")
-  W.fire("TRADE_CLOSED"); W.fire("TRADE_CLOSED"); W.advance(2)
-  eq("bet from gold received", rolls(W)[1].bet, 50000)
+  -- the bug: the second accept completes the trade with no TRADE_ACCEPT_UPDATE(1, 1)
+  W.trade("Bob Smith", 0, 50000)
+  eq("bet from gold received (no both-accepted event)", rolls(W)[1].bet, 50000)
   eq("one R update sent", #W.sentWith("R:"), 1)
   ok("R update carries bet", W.sentWith("R:")[1]:find(":50000$") ~= nil)
   eq("chat line printed (existing behaviour)", #W.printed, 1)
-  -- I lose to Carl, pay him
+  -- I lose to Carl, pay him; no "Trade complete." line: our money change is enough
   W.advance(10)
   W.roll("Carl Stone", 500, 1000); W.roll("Sephya Moon", 1, 500)
-  W.npc = "Carl Stone"; W.tradeGet = 0; W.tradeGive = 30000
-  W.fire("TRADE_SHOW"); W.fire("TRADE_ACCEPT_UPDATE", true, true)
-  W.fire("TRADE_CLOSED"); W.advance(2) -- no "Trade complete." line: TRADE_CLOSED fallback
-  eq("bet from gold paid (fallback path)", rolls(W)[1].bet, 30000)
+  W.trade("Carl Stone", 30000, 0, { noCompleteLine = true })
+  eq("bet from gold paid (no complete line)", rolls(W)[1].bet, 30000)
   eq("loser stored right", rolls(W)[1].l, "Sephya Moon")
   -- trade with no matching roll, cancelled trade
-  W.npc = "Dan Ivy"; W.tradeGive = 100
-  W.fire("TRADE_SHOW"); W.fire("TRADE_ACCEPT_UPDATE", 1, 1); W.sys("Trade complete.")
+  W.trade("Dan Ivy", 100, 0, { accept = true })
   eq("trade with no roll changes nothing", #rolls(W), 2)
   W.roll("Sephya Moon", 500, 1000); W.roll("Dan Ivy", 1, 500)
-  W.fire("TRADE_SHOW"); W.tradeGet = 900; W.tradeGive = 0
-  W.fire("TRADE_ACCEPT_UPDATE", 1, 1); W.fire("TRADE_ACCEPT_UPDATE", 0, 0); W.fire("TRADE_CLOSED"); W.advance(2)
+  W.trade("Dan Ivy", 0, 900, { accept = true, cancel = true })
   eq("cancelled trade sets no bet", rolls(W)[1].bet, nil)
   -- partner is someone outside the guild
-  W.npc = "Random Stranger"
-  W.fire("TRADE_SHOW"); W.fire("TRADE_ACCEPT_UPDATE", 1, 1); W.sys("Trade complete.")
+  W.trade("Random Stranger", 0, 900, { accept = true })
   eq("non-guild partner ignored", rolls(W)[1].bet, nil)
+  -- money not updated yet when the window closes: the trade window's numbers (read while open) are used
+  W.npc = "Dan Ivy"; W.tradeGet = 700
+  W.fire("TRADE_SHOW"); W.fire("TRADE_MONEY_CHANGED"); W.tradeGet = 0
+  W.sys("Trade complete."); W.fire("TRADE_CLOSED"); W.advance(4)
+  eq("window numbers used when money lags", rolls(W)[1].bet, 700)
+end
+
+do -- two guildmates share a first name: the bet goes on the roll with the right one
+  local W = newWorld({ roster = { "Sephya Moon", "Bob Smith", "Bob Jones" } })
+  W.login()
+  W.roll("Sephya Moon", 500, 1000); W.roll("Bob Smith", 1, 500)
+  W.advance(10)
+  W.roll("Sephya Moon", 500, 1000); W.roll("Bob Jones", 1, 500)
+  W.trade("Bob Smith", 0, 1200)
+  eq("Bob Smith's roll gets the bet", rolls(W)[2].bet, 1200)
+  eq("Bob Jones's roll does not", rolls(W)[1].bet, nil)
+end
+
+do -- /gpvp bet: set a missed bet by hand
+  local W = newWorld()
+  W.login()
+  W.slash("bet 5g")
+  eq("no roll: nothing set", rolls(W)[1], nil)
+  W.roll("Sephya Moon", 500, 1000); W.roll("Bob Smith", 1, 500)
+  W.sent = {}
+  W.slash("bet")
+  eq("no amount: nothing set", rolls(W)[1].bet, nil)
+  W.slash("bet 50g 20s")
+  eq("bet set by hand", rolls(W)[1].bet, 502000)
+  ok("sent to the guild", W.sentWith("R:")[1] ~= nil and W.sentWith("R:")[1]:find(":502000$") ~= nil)
+  W.advance(10)
+  W.roll("Carl Stone", 500, 1000); W.roll("Dan Ivy", 1, 500)
+  W.slash("bet 70")
+  eq("other people's rolls are not touched", rolls(W)[1].bet, nil)
+  eq("a known bet is not overwritten", rolls(W)[2].bet, 502000)
+  W.advance(10)
+  W.roll("Sephya Moon", 500, 1000); W.roll("Carl Stone", 1, 500)
+  W.slash("bet 70")
+  eq("plain number = gold", rolls(W)[1].bet, 700000)
 end
 
 do -- 30-minute window, and an older record received later sitting on top
@@ -781,8 +903,7 @@ do -- 30-minute window, and an older record received later sitting on top
   W.login()
   W.roll("Sephya Moon", 500, 1000); W.roll("Bob Smith", 1, 500)
   W.advance(1801)
-  W.npc = "Bob Smith"; W.tradeGet = 777
-  W.fire("TRADE_SHOW"); W.fire("TRADE_ACCEPT_UPDATE", 1, 1); W.sys("Trade complete.")
+  W.trade("Bob Smith", 0, 777)
   eq("trade after 30 min sets no bet", rolls(W)[1].bet, nil)
 
   W.roll("Sephya Moon", 500, 1000); W.roll("Bob Smith", 1, 500)
@@ -790,7 +911,7 @@ do -- 30-minute window, and an older record received later sitting on top
   -- a guildmate's bet update for a deathroll 40 minutes old we never saw: inserted at the top
   W.addon(string.format("R:Carl Stone:MAGE:Dan Ivy::%d:5000", W.server() - 2400), "Carl Stone")
   eq("old received roll sits first", rolls(W)[1].w, "Carl Stone")
-  W.fire("TRADE_SHOW"); W.tradeGet = 4242; W.fire("TRADE_ACCEPT_UPDATE", 1, 1); W.sys("Trade complete.")
+  W.trade("Bob Smith", 0, 4242)
   eq("bet still found behind an older record", rolls(W)[2].bet, 4242)
 end
 
@@ -824,7 +945,7 @@ do
   W.sent = {}
   W.slash("reset")
   eq("reset drops other members", W.db().members["Bob Smith"], nil)
-  eq("reset re-adds me", W.mine().total, 5)
+  eq("reset re-adds me", W.mine().total, 15)
   eq("reset zeroes my weekly kills", W.mine().weekly, 0)
   eq("reset zeroes my weekly deaths", W.mine().dWeekly, 0)
   eq("reset keeps my death total", W.mine().dTotal, 1)
@@ -888,8 +1009,7 @@ do
     W.slash("gold off")
     eq("gold: my hidden gold left out of Guild Sync's board too", find(L.leaderboardRows(W.db(), "gold", now), "Sephya Moon"), nil)
     W.roll("Sephya Moon", 500, 1000); W.roll("Bob Smith", 1, 500)
-    W.npc = "Bob Smith"; W.tradeGet = 25000
-    W.fire("TRADE_SHOW"); W.fire("TRADE_ACCEPT_UPDATE", 1, 1); W.sys("Trade complete.")
+    W.trade("Bob Smith", 0, 25000)
     W.addon(string.format("R:Carl Stone:MAGE:Dan Ivy::%d:-1", now - 100), "Carl Stone")
     local r = L.leaderboardRows(W.db(), "rolls", now)
     eq("rolls: net from bet", find(r, "Sephya Moon").net, 25000)
@@ -902,37 +1022,57 @@ do
   end
 end
 
-do -- GFoA: battleground kills never count, world PvP kills do
+do -- GFoA: battleground kills never count for World PvP; All Kills has them
   local W = newWorld({ hk = 100 })
   W.login()
   W.hk = 102; W.fire("PLAYER_PVP_KILLS_CHANGED"); W.advance(11)
-  eq("world kills counted", W.mine().total, 2)
-  -- zone into Warsong Gulch, get 10 kills
-  W.instance = "pvp"; W.fire("PLAYER_ENTERING_WORLD", false, false)
-  W.hk = 112; W.fire("PLAYER_PVP_KILLS_CHANGED"); W.advance(11)
-  eq("BG kills not counted", W.mine().total, 2)
-  eq("BG kills not in weekly", W.mine().weekly, 2)
+  eq("world kills counted", W.mine().ow, 2)
+  -- a world kill read on the loading screen into a BG belongs to the world
+  W.hk = 103; W.instance = "pvp"; W.fire("PLAYER_ENTERING_WORLD", false, false); W.advance(11)
+  eq("world kill read on the way into a BG counted", W.mine().ow, 3)
+  -- 10 kills in Warsong Gulch
+  W.hk = 113; W.fire("PLAYER_PVP_KILLS_CHANGED"); W.advance(11)
+  eq("BG kills not in World PvP", W.mine().ow, 3)
+  eq("BG kills not in World PvP weekly", W.mine().owWeekly, 3)
+  eq("BG kills in All Kills", W.mine().total, 113)
   -- the API catches up only after the loading screen out of the BG: still BG kills
   W.hk = 115; W.instance = nil; W.fire("PLAYER_ENTERING_WORLD", false, false); W.advance(11)
-  eq("late BG kills read on the way out not counted", W.mine().total, 2)
-  W.hk = 116; W.fire("PLAYER_PVP_KILLS_CHANGED"); W.advance(11)
-  eq("back in the world: counting again", W.mine().total, 3)
-  -- a world kill read on the loading screen into a BG belongs to the world
-  W.hk = 117; W.instance = "pvp"; W.fire("PLAYER_ENTERING_WORLD", false, false); W.advance(11)
-  eq("world kill read on the way into a BG counted", W.char().worldKills, 4)
+  eq("late BG kills read on the way out not counted", W.mine().ow, 3)
+  -- ... or even a minute later
+  W.advance(50); W.hk = 116; W.fire("PLAYER_PVP_KILLS_CHANGED"); W.advance(11)
+  eq("BG kills reaching the count within 2 minutes not counted", W.mine().ow, 3)
+  W.advance(120); W.hk = 117; W.fire("PLAYER_PVP_KILLS_CHANGED"); W.advance(11)
+  eq("back in the world after the grace time: counting again", W.mine().ow, 4)
+  eq("All Kills has every kill", W.mine().total, 117)
   eq("debug runs", pcall(W.slash, "debug"), true)
 end
 
-do -- GFoA: honor-line fallback skips battleground kills too
-  local W = newWorld({ noApi = true })
+do -- GFoA: the BG grace time survives a relog (saved per character)
+  local shared = {}
+  local A = newWorld({ db = shared, hk = 100 })
+  A.login()
+  A.instance = "pvp"; A.fire("PLAYER_ENTERING_WORLD", false, false); A.advance(11)
+  A.hk = 105 -- kills in the BG the addon hasn't read yet
+  A.fire("PLAYER_LOGOUT")
+  local A2 = newWorld({ db = shared, hk = 108, server = A.server() + 30 }) -- back outside 30 s later
+  A2.login()
+  A2.advance(11)
+  eq("BG kills read after a relog not counted", A2.mine().ow, 0)
+  eq("... but in All Kills", A2.mine().total, 108)
+end
+
+do -- GFoA: kills in a raid group don't count for World PvP
+  local W = newWorld({ hk = 100 })
   W.login()
-  local line = "Grunt Zog dies, honorable kill Rank: Scout (Estimated Honor Points: 12)"
-  W.fire("CHAT_MSG_COMBAT_HONOR_GAIN", line)
-  W.instance = "pvp"
-  W.fire("CHAT_MSG_COMBAT_HONOR_GAIN", line); W.fire("CHAT_MSG_COMBAT_HONOR_GAIN", line)
-  W.advance(11)
-  eq("log: only the world kill counts", W.mine().total, 1)
-  eq("log: all honor lines still in logKills", W.char().logKills, 3)
+  W.G.IsInRaid = function() return true end
+  W.fire("GROUP_ROSTER_UPDATE")
+  W.hk = 103; W.fire("PLAYER_PVP_KILLS_CHANGED"); W.advance(11)
+  eq("raid kills not in World PvP", W.mine().ow, 0)
+  eq("raid kills in All Kills", W.mine().total, 103)
+  W.G.IsInRaid = function() return false end
+  W.fire("GROUP_ROSTER_UPDATE")
+  W.hk = 104; W.fire("PLAYER_PVP_KILLS_CHANGED"); W.advance(11)
+  eq("out of the raid: counting again", W.mine().ow, 1)
 end
 
 print(string.format("%d passed, %d failed", passed, failed))
