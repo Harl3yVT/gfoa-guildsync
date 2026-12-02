@@ -1,7 +1,7 @@
 ---------------------------------------------------------------------
 -- Gay Furries of Azeroth Leaderboard
--- Three guild leaderboards: PvP kills (new kills count in world PvP only: no battlegrounds, no raid groups; kills
--- made before 0.3.1 are kept),
+-- Guild leaderboards: World PvP kills (open world only: no battlegrounds, no raid groups, no kills on players 10+
+-- levels below; started at 0 in 0.4.0), All Kills (every honorable kill, BGs included),
 -- deaths (weekly + lifetime), gold.
 -- Target: WoW Forever client 1.60.1 (Classic-style API, Interface 16001)
 ---------------------------------------------------------------------
@@ -36,7 +36,7 @@ end
 local db
 local ready = false
 local board = "pvp" -- "pvp", "deaths" or "gold"
-local sortKey = "weekly"
+local sortKey = "owWeekly" -- GFoA: the World PvP board's default sort
 local sortAsc = false
 local Refresh -- forward declaration
 
@@ -85,15 +85,18 @@ local function Char()
     return c
 end
 
--- GFoA: the PvP board counts world PvP kills only, never battleground kills. GetPVPLifetimeStats() includes BG
--- kills and can't be split, so the board keeps its own per-character counters that only grow outside a BG:
---   c.worldKills  - increases of the API lifetime count seen outside a BG (c.apiSeen = last API value seen)
---   c.logWorld    - honorable-kill chat lines seen outside a BG (fallback on a client without the lifetime API)
--- c.logKills still counts every honor line. Kills made before the switch can't be told apart (the game only gives one
--- lifetime number), so everyone KEEPS them: the first sync seeds the world counters with the old totals and only kills
--- after that skip battlegrounds. c.killsV = 3 marks that seed. Version 2 (addon 1.8.3) wrongly restarted totals at 0;
--- version 3 puts the lifetime count back and keeps this week's count where it was.
-local KILLS_VERSION = 3
+-- GFoA: two kill boards (0.4.0).
+--   All Kills (c.allKills): the game's lifetime honorable-kill count, BGs included (GetPVPLifetimeStats()).
+--   World PvP (c.owKills): open world only. It grows by the increases of that lifetime count, minus kills made in a
+--     battleground or raid group and kills on players 10+ levels below you. c.owSeen = last API value folded in.
+-- The old world counter (c.worldKills, 0.3.1-0.3.5) kept every kill made before 0.3.1, BG kills included, and missed
+-- BG kills that reached the count after the loading screen out of the BG. The game only gives one lifetime number, so
+-- old kills can't be split: World PvP restarts at 0 (c.owV = OW_VERSION marks that). c.worldKills is left in place.
+-- Grey kills give no honorable kill in the game, so neither board can see them.
+local OW_VERSION = 1
+local BG_GRACE = 120   -- seconds after leaving a BG in which new kills still count as BG kills (the count can lag)
+local KILL_WINDOW = 30 -- seconds: an enemy player's death we saw this recently can be the kill the count just gained
+local LOW_LEVEL = 10   -- World PvP skips kills on players this many levels (or more) below you
 local wasBG, wasRaid = false, false -- were we in a battleground / raid group at the last kill sync (this session)
 
 local function InBattleground()
@@ -115,55 +118,102 @@ local function KillCounts()
     return not InBattleground() and not InRaidGroup()
 end
 
--- Folds new API kills into c.worldKills unless they were made in a BG or raid group. zoneChange = true for loading
--- screens and group changes: kills read then belong to the zone / group we just left (wasBG, wasRaid), not the new one.
--- GFoA: this is the board's count. The honorable-kill chat line never reaches addons on this client (c.logKills stays
--- empty while the API count grows), so the board can't be fed from it.
+-- Enemy players we saw die (target, focus, mouseover, nameplates), newest last: { level = n or nil, t = GetTime() }.
+-- The kill count says how many kills, never who, so a new kill is matched with a death seen just before it.
+local recentDeaths = {}
+local deadSeen = {} -- guid -> GetTime(): list each death once
+
+-- calls an API without erroring; nil for a missing function or a secret value
+local function Safe(f, ...)
+    if not f then return nil end
+    local ok, v = pcall(f, ...)
+    if not ok or (issecretvalue and issecretvalue(v)) then return nil end
+    return v
+end
+
+local function NoteDeath(unit)
+    if not unit or not Safe(UnitExists, unit) then return end
+    if not Safe(UnitIsPlayer, unit) or not Safe(UnitIsEnemy, "player", unit) then return end
+    if not Safe(UnitIsDeadOrGhost, unit) then return end
+    local now = GetTime()
+    local guid = Safe(UnitGUID, unit)
+    if guid then
+        if deadSeen[guid] and now - deadSeen[guid] < 60 then return end
+        deadSeen[guid] = now
+    end
+    local lvl = Safe(UnitLevel, unit)
+    recentDeaths[#recentDeaths + 1] = { level = type(lvl) == "number" and lvl or nil, t = now }
+end
+
+-- How many of n new kills count for World PvP. Each kill takes the highest-level death seen in the last KILL_WINDOW
+-- seconds (we can't tell whose kill a death was, so when unsure the kill counts); a victim LOW_LEVEL+ levels below us
+-- doesn't count, so a kill is skipped only when every death seen was a low-level one. A kill with no death seen (or no level) counts: the game already
+-- gives no kill for grey players. UnitLevel -1 (skull) means far above us.
+local function CountWorldKills(n)
+    local now = GetTime()
+    local keep = {}
+    for _, d in ipairs(recentDeaths) do
+        if now - d.t <= KILL_WINDOW then keep[#keep + 1] = d end
+    end
+    recentDeaths = keep
+    for guid, t in pairs(deadSeen) do
+        if now - t >= 60 then deadSeen[guid] = nil end
+    end
+    local myLevel = UnitLevel("player") or 0
+    local counted = 0
+    for _ = 1, n do
+        local best, bestLevel = nil, nil
+        for i, d in ipairs(recentDeaths) do
+            local lv = (d.level == nil or d.level <= 0) and math.huge or d.level -- unknown / skull = far above us
+            if not best or lv > bestLevel then best, bestLevel = i, lv end
+        end
+        local d = best and table.remove(recentDeaths, best)
+        if not (d and d.level and d.level > 0 and d.level <= myLevel - LOW_LEVEL) then counted = counted + 1 end
+    end
+    return counted
+end
+
+-- Folds new API kills into both boards. zoneChange = true for loading screens and group changes: kills read then belong
+-- to the zone / group we just left (wasBG, wasRaid), not the new one. Kills still reaching the count up to BG_GRACE
+-- seconds after a BG (c.bgUntil, saved, so a /reload or relog doesn't lose it) are BG kills too.
+-- The honorable-kill chat line never reaches addons on this client, so the boards can't be fed from it.
+-- Returns true when new kills were read (the caller then schedules a broadcast).
 local function SyncKills(zoneChange)
-    if not db or not ready then return end -- honor stats can read 0 for a moment after login
+    if not db or not ready then return false end -- honor stats can read 0 for a moment after login
     local c = Char()
+    local now = GetServerTime()
     local nowBG, nowRaid = InBattleground(), InRaidGroup()
-    local skip = wasBG or wasRaid or (not zoneChange and (nowBG or nowRaid))
+    if c.bgUntil and c.bgUntil > now + BG_GRACE then c.bgUntil = nil end -- clock oddity
+    local skip = wasBG or wasRaid or (c.bgUntil or 0) >= now or (not zoneChange and (nowBG or nowRaid))
     local api = ApiLifetimeKills()
-    if c.killsV ~= KILLS_VERSION then -- one-time seed: keep every kill made before the switch
-        -- GFoA fix: only a client without the API seeds from honor lines. A leftover "/gpvp source log" used to skip the
-        -- bad-0-read guard below, so the next real reading was added on top of the kept kills.
-        local logMode = not api
-        -- GFoA fix: a 0 here is usually a bad read (honor stats load late). Seeding on it set apiSeen = 0, so the next
-        -- real reading was added on top of the kept kills. Wait for a real number; a character with truly 0 kills
-        -- seeds on its first kill instead.
-        if api == 0 and not logMode then wasBG, wasRaid = nowBG, nowRaid; return end
-        local old -- the number this week's base was measured against
-        if c.killsV == 2 then
-            old = logMode and (c.logWorld or 0) or (c.worldKills or 0)
-        else
-            old = logMode and (c.logKills or 0) or api
+    local changed = false
+    -- a 0 is usually a bad read (honor stats load late); a lower reading too (the lifetime count never drops)
+    if api and api > 0 then
+        c.allKills = math.max(c.allKills or 0, api)
+        if c.owV ~= OW_VERSION then -- World PvP starts fresh: only kills from now on
+            c.owV, c.owKills, c.owSeen = OW_VERSION, 0, api
+            c.weekBase = 0
+            recentDeaths = {}
+        elseif c.owSeen == nil then
+            c.owSeen = api
+        elseif api > c.owSeen then
+            changed = true
+            local n = api - c.owSeen
+            if skip then
+                recentDeaths = {} -- those deaths were BG / raid kills
+            else
+                c.owKills = (c.owKills or 0) + CountWorldKills(n)
+            end
+            c.owSeen = api
         end
-        if api then
-            c.worldKills = math.max(c.worldKills or 0, api)
-            c.apiSeen = api
-        end
-        c.logWorld = math.max(c.logWorld or 0, c.logKills or 0)
-        c.killsV = KILLS_VERSION
-        local new = logMode and c.logWorld or c.worldKills
-        if c.weekBase then c.weekBase = c.weekBase + (new - old) end -- this week's count stays the same
-        wasBG, wasRaid = nowBG, nowRaid
-        return
     end
-    if api then
-        if c.apiSeen == nil then
-            c.apiSeen = api -- first reading: baseline only
-        elseif api > c.apiSeen then
-            if not skip then c.worldKills = (c.worldKills or 0) + (api - c.apiSeen) end
-            c.apiSeen = api
-        end -- a lower reading is a bad read (the lifetime count never drops): ignore it
-    end
+    if nowBG or wasBG then c.bgUntil = now + BG_GRACE end
     wasBG, wasRaid = nowBG, nowRaid
+    return changed
 end
 
 local function CurrentKills()
-    local c = Char()
-    return c.worldKills or c.logWorld or 0 -- GFoA: logWorld only on a client without the lifetime API
+    return Char().owKills or 0
 end
 
 -- Updates and returns the player's own entry.
@@ -174,20 +224,29 @@ local function UpdateOwn()
     local kills = CurrentKills()
     local deaths = c.deaths or 0
 
-    if c.weekId ~= wk then -- new week: re-baseline both weekly counters
+    -- GFoA: All Kills board (BGs included). c.allKills stays nil until the first real (non-zero) reading: honor stats
+    -- often read 0 just after login, and a 0 base would turn the next good reading into "every kill this week".
+    local known = c.allKills ~= nil
+    local all = c.allKills or 0
+    if c.weekId ~= wk then -- new week: re-baseline the weekly counters
         c.weekId = wk
         c.weekBase = kills
         c.dWeekBase = deaths
+        c.allWeekBase = known and all or nil
     end
     if not c.weekBase then c.weekBase = kills end
     if not c.dWeekBase then c.dWeekBase = deaths end
+    if known and (not c.allWeekBase or all < c.allWeekBase) then c.allWeekBase = all end
     -- GFoA fix: a lower kill count (another character on this account-wide DB, or a bad read) used to lower the
     -- base, so the next normal reading counted the whole difference as this week's kills. Clamp at 0 instead.
     if deaths < c.dWeekBase then c.dWeekBase = deaths end
 
     local _, class = UnitClass("player")
     local m = {
-        total = kills, weekly = math.max(0, kills - c.weekBase),
+        -- GFoA 0.4.0: total / weekly = All Kills (the numbers every guildmate's addon already sends);
+        -- ow / owWeekly = World PvP (only 0.4.0+ clients send it, on the W: line)
+        total = all, weekly = known and math.max(0, all - c.allWeekBase) or 0,
+        ow = kills, owWeekly = math.max(0, kills - c.weekBase), owWeek = wk,
         dTotal = deaths, dWeekly = deaths - c.dWeekBase,
         -- GFoA fix: Hidden Mode also hides your own saved entry (SavedVariables get uploaded to the guild Discord)
         gold = (db.shareGold == false) and -1 or (GetMoney() or 0),
@@ -195,6 +254,10 @@ local function UpdateOwn()
     }
     local me = MyName()
     local first = UnitName("player")
+    local old = db.members[me]
+    if not known and old and old.week == wk then -- no reading yet: keep showing the last numbers, not 0
+        m.total, m.weekly = old.total or 0, old.weekly or 0
+    end
     if first and first ~= me then db.members[first] = nil end -- old first-name-only entry
     db.members[me] = m
     return m
@@ -435,7 +498,10 @@ end
 ---------------------------------------------------------------------
 -- Networking
 -- Message: kills:killsWeekly:weekId:CLASS:deaths:deathsWeekly:copper
--- copper is -1 if the player chose not to share their gold.
+-- copper is -1 if the player chose not to share their gold. kills = All Kills (BGs included) since 0.4.0; older
+-- clients send their old world counter there.
+-- GFoA 0.4.0: W:worldKills:worldKillsWeekly:weekId for the World PvP board, sent right after. Older clients ignore it
+-- (it matches none of their patterns).
 ---------------------------------------------------------------------
 local lastSend, pending = 0, false
 
@@ -446,6 +512,7 @@ local function Broadcast()
     local gold = (db.shareGold == false) and -1 or m.gold
     SendAddonMessage(PREFIX, string.format("%d:%d:%d:%s:%d:%d:%.0f",
         m.total, m.weekly, m.week, m.class, m.dTotal, m.dWeekly, gold), "GUILD")
+    SendAddonMessage(PREFIX, string.format("W:%d:%d:%d", m.ow, m.owWeekly, m.owWeek), "GUILD")
     lastSend = GetTime()
     if Refresh then Refresh() end
 end
@@ -510,6 +577,8 @@ local function RecordRoll(w, l, wc, lc, t, bet)
     while #db.rolls > 500 do table.remove(db.rolls) end
     return "new"
 end
+
+local MAX_BET = 10000 * 10000 -- 10,000g: /gpvp bet refuses more (a typo guard)
 
 local function SendRoll(d)
     if IsInGuild() then
@@ -605,7 +674,10 @@ local function OnRollMessage(msg)
 end
 
 -- the bet: gold the loser trades to the winner shortly after a deathroll
-local trade = { partner = nil, agreed = false, give = 0, get = 0, done = false }
+-- GFoA fix (0.4.0): the bet used to be read only from TRADE_ACCEPT_UPDATE with both sides accepted. When the second
+-- player accepts, the trade often completes without that event, so the bet was missed ("?"). Now the trade's gold is
+-- read on every trade update, and the real amount comes from our own money before and after the trade.
+local trade = { partner = nil, give = 0, get = 0, done = true }
 
 local function TradePartnerName()
     local n = GetUnitName and GetUnitName("NPC", false)
@@ -614,56 +686,86 @@ local function TradePartnerName()
     return n
 end
 
-local function CommitTrade()
-    if trade.done or not trade.agreed or not db then return end
-    trade.done = true
-    local partner = trade.partner and ResolveGuildName(Ambiguate(trade.partner, "short"))
-    if not partner then return end                      -- guild members only
-    local net = (trade.get or 0) - (trade.give or 0)    -- >0: I received gold, <0: I paid
-    if net == 0 then return end
+local function CoinText(c)
+    return (GetCoinTextureString and GetCoinTextureString(c)) or Coin(math.floor(c / 10000), "g")
+end
+
+-- does this roll's player name match the trade partner? A partner known only by first name matches on the first name.
+local function SamePlayer(rollName, partner)
+    if not partner then return false end
+    if rollName == partner then return true end
+    return not partner:find(" ", 1, true) and rollName:match("^(%S+)") == partner
+end
+
+-- Puts the bet on our newest unpaid deathroll (last 30 minutes) with the trade partner. net > 0: we were paid (we
+-- won), net < 0: we paid (we lost). With no partner name, it only goes on a roll if exactly one fits.
+local function ApplyBet(net, partner)
+    if not db or net == 0 then return false end
     local me, now = MyName(), GetServerTime()
+    local match, count = nil, 0
     for _, d in ipairs(db.rolls or {}) do
-        -- GFoA fix: skip old rows instead of stopping; a late-received older roll can sit above newer ones
+        -- skip old rows instead of stopping; a late-received older roll can sit above newer ones
         if now - d.t <= 1800 and not d.bet then
-            local ok
-            if net > 0 then ok = (d.w == me and d.l == partner) else ok = (d.l == me and d.w == partner) end
-            if ok then
-                d.bet = math.abs(net)
-                SendRoll(d)
-                print("|cff33ff99GayFurriesLeaderboard:|r deathroll bet recorded: " .. ((GetCoinTextureString and GetCoinTextureString(d.bet)) or Coin(math.floor(d.bet / 10000), "g"))
-                    .. " (" .. d.w .. " beat " .. d.l .. ")")
-                if Refresh then Refresh() end
-                return
+            local other
+            if net > 0 and d.w == me then other = d.l elseif net < 0 and d.l == me then other = d.w end
+            if other then
+                if partner and SamePlayer(other, partner) then match, count = d, 1; break end
+                if not partner then match = match or d; count = count + 1 end
             end
         end
     end
+    if not match or count ~= 1 then return false end
+    match.bet = math.abs(net)
+    SendRoll(match)
+    print("|cff33ff99GayFurriesLeaderboard:|r deathroll bet recorded: " .. CoinText(match.bet)
+        .. " (" .. match.w .. " beat " .. match.l .. ")")
+    if Refresh then Refresh() end
+    return true
+end
+
+-- reads the gold both sides have put in, while the trade window is open
+local function SnapTradeMoney()
+    if trade.done then return end
+    trade.partner = trade.partner or TradePartnerName()
+    local give = GetPlayerTradeMoney and GetPlayerTradeMoney() or 0
+    local get = GetTargetTradeMoney and GetTargetTradeMoney() or 0
+    if give > 0 or get > 0 then trade.give, trade.get = give, get end -- 0 after the window closes: keep the last values
+end
+
+-- the trade finished (or the window closed): our money change is the real amount; the trade window's numbers are the
+-- fallback while our money hasn't updated yet. A cancelled trade changes nothing, so nothing is recorded.
+local function CommitTrade(final)
+    if trade.done or trade.cancelled or not db then return end
+    local net = (GetMoney() or 0) - (trade.money0 or GetMoney() or 0)
+    if net == 0 and trade.complete and final then net = (trade.get or 0) - (trade.give or 0) end
+    if net == 0 then return end -- not finished yet (or no gold changed hands)
+    trade.done = true
+    local partner = trade.partner and Ambiguate(trade.partner, "short")
+    partner = partner and (ResolveGuildName(partner) or partner)
+    ApplyBet(net, partner)
 end
 
 local function OnTradeEvent(event, ...)
     if event == "TRADE_SHOW" then
-        trade = { partner = TradePartnerName(), agreed = false, give = 0, get = 0, done = false }
-    elseif event == "TRADE_ACCEPT_UPDATE" then
-        local mine, theirs = ...
-        if (mine == 1 or mine == true) and (theirs == 1 or theirs == true) then
-            trade.partner = trade.partner or TradePartnerName()
-            trade.give = GetPlayerTradeMoney and GetPlayerTradeMoney() or 0
-            trade.get = GetTargetTradeMoney and GetTargetTradeMoney() or 0
-            trade.agreed = true
-        else
-            trade.agreed = false
-        end
+        trade = { partner = TradePartnerName(), give = 0, get = 0, done = false, money0 = GetMoney() }
     elseif event == "TRADE_CLOSED" then
-        -- fallback if the "Trade complete." message isn't seen: commit unless it was cancelled
-        C_Timer.After(1.5, function() if trade.agreed and not trade.cancelled then CommitTrade() end end)
+        SnapTradeMoney()
+        -- our money can update a moment after the window closes: look twice
+        C_Timer.After(1, function() CommitTrade(false) end)
+        C_Timer.After(3, function() CommitTrade(true) end)
+    else -- TRADE_ACCEPT_UPDATE / TRADE_MONEY_CHANGED
+        SnapTradeMoney()
     end
 end
 
 local function OnTradeSystemMessage(msg)
     if type(msg) ~= "string" then return end
     if msg == (ERR_TRADE_COMPLETE or "Trade complete.") then
-        CommitTrade()
+        trade.complete = true
+        C_Timer.After(1, function() CommitTrade(false) end)
+        C_Timer.After(3, function() CommitTrade(true) end)
     elseif msg == (ERR_TRADE_CANCELLED or "Trade cancelled.") then
-        trade.agreed = false
+        trade.cancelled = true
     end
 end
 
@@ -706,12 +808,40 @@ local function OnAddonMessage(prefix, text, channel, sender)
         return
     end
 
+    -- GFoA: deathroll bet set by hand: B:winner:loser:time:bet (0.4.0+). Unlike R it may replace a known bet (fixing a
+    -- typo), so it is only taken from one of the two players.
+    local bw, bl, bt, bb = text:match("^B:([^:]+):([^:]+):(%d+):(%d+)$")
+    if bw then
+        bt, bb = tonumber(bt), tonumber(bb)
+        if (name == bw or name == bl) and bb > 0 and bb <= MAX_BET then
+            local hit = false
+            for _, d in ipairs(db.rolls or {}) do
+                if d.w == bw and d.l == bl and math.abs(d.t - bt) <= 5 then d.bet = bb; hit = true; break end
+            end
+            if not hit then RecordRoll(bw, bl, "", "", bt, bb) end
+            if Refresh then Refresh() end
+        end
+        return
+    end
+
+    -- GFoA: World PvP board: W:worldKills:worldKillsWeekly:weekId (0.4.0+)
+    local ka, kaw, kwk = text:match("^W:(%d+):(%d+):(%d+)$")
+    if ka then
+        local m = db.members[name] or { total = 0, weekly = 0, week = tonumber(kwk), class = "", gold = -1 }
+        m.ow, m.owWeekly, m.owWeek = tonumber(ka), tonumber(kaw), tonumber(kwk)
+        db.members[name] = m
+        if Refresh then Refresh() end
+        return
+    end
+
     local k, kw, wk, class, rest = text:match("^(%d+):(%d+):(%d+):(%u*)(.*)$")
     if not k then return end
     local d, dw, g = rest:match("^:(%d+):(%d+):(-?%d+)$") -- older clients don't send these
+    local old = db.members[name] or {}
     db.members[name] = {
         total = tonumber(k), weekly = tonumber(kw), week = tonumber(wk), class = class,
         dTotal = tonumber(d) or 0, dWeekly = tonumber(dw) or 0, gold = tonumber(g) or -1,
+        ow = old.ow, owWeekly = old.owWeekly, owWeek = old.owWeek, -- from their W: line
         updated = time(),
     }
     if Refresh then Refresh() end
@@ -815,9 +945,12 @@ local function TimeAgo(sec)
 end
 
 -- the leaderboards
-local BOARD_ORDER = { "overall", "pvp", "deaths", "gold", "duels", "rolls", "rollrank" }
+local BOARD_ORDER = { "overall", "pvp", "allkills", "deaths", "gold", "duels", "rolls", "rollrank" }
 local BOARDS = {
-    pvp = { label = "PvP Kills", subtitle = "PvP Leaderboard", defaultSort = "weekly",
+    -- GFoA 0.4.0: World PvP = open world only (no BGs, no raid groups, no kills 10+ levels below); All Kills = every kill
+    pvp = { label = "World PvP", subtitle = "Open World Kills", defaultSort = "owWeekly",
+        cols = { { key = "owWeekly", label = "Weekly" }, { key = "ow", label = "Total" } } },
+    allkills = { label = "All Kills", subtitle = "All Kills (BGs included)", defaultSort = "weekly",
         cols = { { key = "weekly", label = "Weekly" }, { key = "total", label = "Total" } } },
     deaths = { label = "Deaths", subtitle = "Death Leaderboard", defaultSort = "dWeekly",
         cols = { { key = "dWeekly", label = "Weekly" }, { key = "dTotal", label = "Total" } } },
@@ -925,9 +1058,9 @@ frame:SetFrameStrata("DIALOG")
 frame:SetClampedToScreen(true)
 frame:SetResizable(true)
 if frame.SetResizeBounds then
-    frame:SetResizeBounds(460, 360, 900, 900)
+    frame:SetResizeBounds(480, 360, 900, 900) -- GFoA: 480 so the 8 tabs fit
 elseif frame.SetMinResize then
-    frame:SetMinResize(460, 360)
+    frame:SetMinResize(480, 360)
     if frame.SetMaxResize then frame:SetMaxResize(900, 900) end
 end
 frame:Hide()
@@ -1057,7 +1190,7 @@ close:SetPoint("TOPRIGHT", -4, -24)
 -- the tab buttons across the top (GFoA: sized so all of them fit the narrowest window)
 local SetBoard -- forward declaration
 local tabs = {}
-local TAB_W, TAB_STEP = 60, 63
+local TAB_W, TAB_STEP = 56, 58 -- GFoA: 8 tabs since the All Kills board (min window width 480)
 for i, id in ipairs(BOARD_ORDER) do
     local b = CreateFrame("Button", nil, frame)
     b:SetSize(TAB_W, 22)
@@ -1595,12 +1728,16 @@ function Refresh()
     else
     for name, m in pairs(db.members) do
         local cur = (m.week == wk) -- a stale week counts as 0
-        list[#list + 1] = {
-            name = name, class = m.class,
-            total = m.total or 0, weekly = cur and (m.weekly or 0) or 0,
-            dTotal = m.dTotal or 0, dWeekly = cur and (m.dWeekly or 0) or 0,
-            gold = m.gold or -1,
-        }
+        -- GFoA: World PvP only lists members whose addon sends it (0.4.0+)
+        if board ~= "pvp" or m.ow then
+            list[#list + 1] = {
+                name = name, class = m.class,
+                total = m.total or 0, weekly = cur and (m.weekly or 0) or 0,
+                dTotal = m.dTotal or 0, dWeekly = cur and (m.dWeekly or 0) or 0,
+                ow = m.ow or 0, owWeekly = (m.owWeek == wk) and (m.owWeekly or 0) or 0,
+                gold = m.gold or -1,
+            }
+        end
     end
     end
     table.sort(list, function(a, b)
@@ -1931,9 +2068,27 @@ pcall(ev.RegisterEvent, ev, "PLAYER_EQUIPMENT_CHANGED") -- GFoA: gear score
 pcall(ev.RegisterEvent, ev, "TRADE_SHOW")
 pcall(ev.RegisterEvent, ev, "TRADE_ACCEPT_UPDATE")
 pcall(ev.RegisterEvent, ev, "TRADE_CLOSED")
+pcall(ev.RegisterEvent, ev, "TRADE_MONEY_CHANGED") -- GFoA: deathroll bets (see SnapTradeMoney)
+-- GFoA: seeing enemy players die, for World PvP's level rule (see NoteDeath)
+pcall(ev.RegisterEvent, ev, "UNIT_HEALTH")
+pcall(ev.RegisterEvent, ev, "UNIT_FLAGS")
+pcall(ev.RegisterEvent, ev, "PLAYER_TARGET_CHANGED")
+pcall(ev.RegisterEvent, ev, "UPDATE_MOUSEOVER_UNIT")
+pcall(ev.RegisterEvent, ev, "NAME_PLATE_UNIT_REMOVED")
 
 ev:SetScript("OnEvent", function(_, event, ...)
-    if event == "ADDON_LOADED" then
+    if event == "UNIT_HEALTH" or event == "UNIT_FLAGS" or event == "NAME_PLATE_UNIT_REMOVED" then
+        local unit = ...
+        if unit == "target" or unit == "focus" or unit == "mouseover"
+            or (type(unit) == "string" and unit:find("^nameplate")) then NoteDeath(unit) end
+        return
+    elseif event == "PLAYER_TARGET_CHANGED" then
+        NoteDeath("target")
+        return
+    elseif event == "UPDATE_MOUSEOVER_UNIT" then
+        NoteDeath("mouseover")
+        return
+    elseif event == "ADDON_LOADED" then
         if ... ~= "GayFurriesLeaderboard" then return end
         GayFurriesLeaderboardDB = GayFurriesLeaderboardDB or {}
         db = GayFurriesLeaderboardDB
@@ -1947,12 +2102,13 @@ ev:SetScript("OnEvent", function(_, event, ...)
         end
         if not THEMES[db.theme] or db.theme == "kyy" then db.theme = "gay" end -- the removed Kyy theme
         if RegisterPrefix then RegisterPrefix(PREFIX) end
-        if db.width and db.height then frame:SetSize(db.width, db.height) end
+        if db.width and db.height then frame:SetSize(math.max(480, db.width), db.height) end -- GFoA: 8 tabs need 480
         PlaceMini()
         ApplyTheme()
 
     elseif event == "PLAYER_ENTERING_WORLD" then
-        SyncKills(true) -- GFoA: kills read now belong to the zone we left (entering or leaving a BG)
+        -- GFoA: kills read now belong to the zone we left (entering or leaving a BG)
+        if SyncKills(true) then ScheduleBroadcast() end
         if db and not playedSession then -- GFoA: played time counts again from this login
             playedSession = true
             local c = Char()
@@ -1967,6 +2123,9 @@ ev:SetScript("OnEvent", function(_, event, ...)
             RequestRoster()
             C_Timer.After(3, RebuildGuildSet)
             C_Timer.NewTicker(300, function() RequestRoster(); Broadcast() end)
+            -- GFoA: fold new kills in soon after they happen (matched with the deaths seen just before them), in case
+            -- PLAYER_PVP_KILLS_CHANGED doesn't fire on this client
+            C_Timer.NewTicker(5, function() if SyncKills() then ScheduleBroadcast() end end)
             C_Timer.NewTicker(30, function() -- keep the "x minutes ago" column fresh
                 if board == "duels" or board == "rolls" then Refresh() end
             end)
@@ -1980,7 +2139,8 @@ ev:SetScript("OnEvent", function(_, event, ...)
         OnRollMessage((...))
         OnTradeSystemMessage((...))
 
-    elseif event == "TRADE_SHOW" or event == "TRADE_ACCEPT_UPDATE" or event == "TRADE_CLOSED" then
+    elseif event == "TRADE_SHOW" or event == "TRADE_ACCEPT_UPDATE" or event == "TRADE_CLOSED"
+        or event == "TRADE_MONEY_CHANGED" then
         OnTradeEvent(event, ...)
 
     elseif event == "GUILD_ROSTER_UPDATE" then
@@ -2007,12 +2167,12 @@ ev:SetScript("OnEvent", function(_, event, ...)
         if ready then ScheduleBroadcast() end
 
     elseif event == "ZONE_CHANGED_NEW_AREA" then
-        SyncKills(true)
+        if SyncKills(true) then ScheduleBroadcast() end
 
     elseif event == "GROUP_ROSTER_UPDATE" or event == "RAID_ROSTER_UPDATE" then
         -- GFoA fix: wasRaid only changed on the next kill sync, so the first world kill after leaving a raid group
         -- (with no loading screen in between) was skipped as a raid kill. Kills read now belong to the old group.
-        SyncKills(true)
+        if SyncKills(true) then ScheduleBroadcast() end
 
     elseif event == "TIME_PLAYED_MSG" then
         -- GFoA: /played (typed by the player) gives the Overall board's played time
@@ -2024,6 +2184,7 @@ ev:SetScript("OnEvent", function(_, event, ...)
         end
 
     elseif event == "PLAYER_LOGOUT" then
+        SyncKills() -- GFoA: fold the last kills in (and save the BG grace time if we leave from a BG)
         if db then -- GFoA: fold this session's online time into the played time
             local c = Char()
             local p = PlayedNow(c)
@@ -2090,6 +2251,7 @@ SlashCmdList["GUILDPVPBOARD"] = function(msg)
         local c = Char() -- GFoA: re-baselines this character's weeks only; the other characters keep theirs
         c.weekBase = nil
         c.dWeekBase = nil
+        c.allWeekBase = nil -- GFoA: All Kills weekly too
         print("|cff33ff99GayFurriesLeaderboard:|r data cleared.")
         Broadcast()
     elseif msg == "debug" then
@@ -2109,7 +2271,9 @@ SlashCmdList["GUILDPVPBOARD"] = function(msg)
         print("  my full name:", MyName(), "| UnitName:", tostring((UnitName("player"))), "second value:", tostring((select(2, UnitName("player")))))
         print("  GetPVPLifetimeStats exists:", GetPVPLifetimeStats ~= nil, "value:", tostring(api))
         print("  kills counted from honor messages:", c.logKills or 0, "outside BGs:", c.logWorld or 0)
-        print("  world PvP kills (no BGs):", c.worldKills or 0, "| in a BG now:", tostring(InBattleground()))
+        print("  World PvP kills:", c.owKills or 0, "| All Kills:", c.allKills or 0, "| in a BG now:",
+            tostring(InBattleground()), "| BG grace left:", math.max(0, (c.bgUntil or 0) - GetServerTime()) .. "s")
+        print("  enemy deaths waiting to match a kill:", #recentDeaths, "| old world counter (unused):", c.worldKills or 0)
         print("  deaths counted:", c.deaths or 0, "weekly base:", tostring(c.dWeekBase))
         print("  sharing gold:", tostring(db.shareGold ~= false))
         local profs = ReadMainProfessions() or c.profs or {}
@@ -2120,17 +2284,73 @@ SlashCmdList["GUILDPVPBOARD"] = function(msg)
         for _ in pairs(guildSet) do gs = gs + 1 end
         print("  duels saved:", #(db.duels or {}), "deathrolls saved:", #(db.rolls or {}), "guild roster names known:", gs)
         print("  week id:", CurrentWeekId(), "kill week base:", tostring(c.weekBase))
-        print("  board kills (no BGs, no raid groups):", CurrentKills(), "| in a raid group now:", tostring(InRaidGroup()))
+        print("  World PvP board kills (no BGs, no raid groups, no 10+ levels below):", CurrentKills(), "| in a raid group now:", tostring(InRaidGroup()))
         ShowDebugCopy(table.concat(copyLines, "\n"))
     elseif msg:match("^source") then
         -- GFoA: the switch is gone. Honor lines never reach addons on Forever, so "log" did nothing for the board.
         db.source = "api"
-        print("|cff33ff99GayFurriesLeaderboard:|r /gpvp source is gone: the board always counts the game's lifetime"
-            .. " kills outside BGs and raid groups.")
+        print("|cff33ff99GayFurriesLeaderboard:|r /gpvp source is gone: World PvP counts the game's lifetime"
+            .. " kills outside BGs and raid groups; All Kills shows every kill.")
     elseif msg == "clearduels" then
         db.duels = {}
         print("|cff33ff99GayFurriesLeaderboard:|r duel log cleared.")
         Refresh()
+    elseif msg:match("^bet") then
+        -- GFoA: /gpvp bet 50g 20s [name] - sets the bet of a deathroll of yours from the last 24 hours, for when the
+        -- trade wasn't picked up. Without a name: your newest roll that shows "?". With a name: your newest roll
+        -- with that player, even if it has a bet (to fix a wrong one). Either player can do it; it is sent to the
+        -- guild (R for older clients, B so a fix replaces the old number).
+        local amountParts, nameParts = {}, {}
+        for tok in msg:gsub("^bet", ""):gmatch("%S+") do
+            if tok:match("^%d[%dgscGSC]*$") or tok:match("^[gscGSC]$") then
+                amountParts[#amountParts + 1] = tok
+            else
+                nameParts[#nameParts + 1] = tok
+            end
+        end
+        local who = #nameParts > 0 and table.concat(nameParts, " ") or nil
+        local amount = table.concat(amountParts, " "):lower()
+        local g = tonumber(amount:match("(%d+)%s*g")) or tonumber(amount:match("^%s*(%d+)%s*$"))
+        local s = tonumber(amount:match("(%d+)%s*s"))
+        local cp = tonumber(amount:match("(%d+)%s*c"))
+        local copper = (g or 0) * 10000 + (s or 0) * 100 + (cp or 0)
+        if copper <= 0 then
+            print("|cff33ff99GayFurriesLeaderboard:|r usage: /gpvp bet 50g (or 50g 20s): sets the bet on your newest"
+                .. " deathroll that shows ?. Add a name (/gpvp bet 50g Bob) to set or fix the bet with that player.")
+            return
+        end
+        if copper > MAX_BET then
+            print("|cff33ff99GayFurriesLeaderboard:|r that bet is over " .. CoinText(MAX_BET) .. "; not set.")
+            return
+        end
+        local me, now = MyName(), GetServerTime()
+        local lwho = who and who:lower()
+        local function isWho(n)
+            if not lwho or not n then return false end
+            n = n:lower()
+            return n == lwho or n:match("^(%S+)") == lwho
+        end
+        for _, d in ipairs(db.rolls or {}) do
+            local mine = (d.w == me or d.l == me) and now - d.t <= 86400
+            local other = d.w == me and d.l or d.w
+            if mine and ((who and isWho(other)) or (not who and not d.bet)) then
+                local fixed = d.bet ~= nil
+                d.bet = copper
+                SendRoll(d)
+                if IsInGuild() then
+                    SendAddonMessage(PREFIX, string.format("B:%s:%s:%d:%.0f", d.w, d.l, d.t, copper), "GUILD")
+                end
+                print("|cff33ff99GayFurriesLeaderboard:|r deathroll bet " .. (fixed and "changed to " or "set: ")
+                    .. CoinText(copper) .. " (" .. d.w .. " beat " .. d.l .. ")")
+                Refresh()
+                return
+            end
+        end
+        if who then
+            print("|cff33ff99GayFurriesLeaderboard:|r no deathroll of yours with " .. who .. " in the last 24 hours.")
+        else
+            print("|cff33ff99GayFurriesLeaderboard:|r no deathroll of yours from the last 24 hours is missing its bet.")
+        end
     elseif msg == "clearrolls" then
         db.rolls = {}
         print("|cff33ff99GayFurriesLeaderboard:|r deathroll history cleared.")
