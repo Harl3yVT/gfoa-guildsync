@@ -382,6 +382,44 @@ do -- World PvP level rule: kills on players 10+ levels below don't count; All K
   eq("a friendly death is not a victim", W.mine().ow, 7)
 end
 
+do -- a low-level death that wasn't ours doesn't make our real kill skip (highest-level death is used)
+  local W = newWorld({ hk = 100 })
+  W.level = 60
+  W.login()
+  W.units.nameplate1 = { level = 30, dead = true, guid = "Player-guarded" } -- dies to a guard
+  W.fire("UNIT_HEALTH", "nameplate1")
+  W.advance(3)
+  W.killEnemy(60); W.advance(11)
+  eq("our level-60 kill counts despite a guard's lowbie kill", W.mine().ow, 1)
+  W.units.nameplate1 = nil
+  W.units.target = nil
+  W.killEnemy(30); W.advance(11)
+  eq("our own low-level kill still skips", W.mine().ow, 1)
+end
+
+do -- honor stats read 0 at login: All Kills weekly must not become the whole lifetime count
+  local W = newWorld({ hk = 0 })
+  W.login()
+  eq("no reading yet: total 0", W.mine().total, 0)
+  eq("no reading yet: weekly 0", W.mine().weekly, 0)
+  W.hk = 500
+  W.fire("PLAYER_PVP_KILLS_CHANGED"); W.advance(11)
+  eq("first real read: total = lifetime", W.mine().total, 500)
+  eq("first real read: weekly not inflated", W.mine().weekly, 0)
+  W.hk = 503
+  W.fire("PLAYER_PVP_KILLS_CHANGED"); W.advance(11)
+  eq("later kills count for the week", W.mine().weekly, 3)
+end
+
+do -- no reading yet, but an entry from this week: keep showing it, don't drop to 0
+  local wk = weekOf(TUE_1500 + 86400)
+  local db = { migratedChars = true, members = { ["Sephya Moon"] = { total = 77, weekly = 4, week = wk } }, chars = {} }
+  local W = newWorld({ hk = 0, db = db })
+  W.login()
+  eq("old total kept until a reading", W.mine().total, 77)
+  eq("old weekly kept until a reading", W.mine().weekly, 4)
+end
+
 do -- upgrade from 0.3.5: World PvP restarts at 0, All Kills is the lifetime count
   local db = { migratedChars = true, members = {}, chars = { ["Sephya Moon"] = {
     killsV = 3, worldKills = 51, apiSeen = 51, weekId = weekOf(TUE_1500 + 86400), weekBase = 25, deaths = 3,
@@ -896,6 +934,39 @@ do -- /gpvp bet: set a missed bet by hand
   W.roll("Sephya Moon", 500, 1000); W.roll("Carl Stone", 1, 500)
   W.slash("bet 70")
   eq("plain number = gold", rolls(W)[1].bet, 700000)
+end
+
+do -- /gpvp bet: cap, fix by name, B: line, joined amounts
+  local W = newWorld()
+  W.login()
+  W.roll("Sephya Moon", 500, 1000); W.roll("Bob Smith", 1, 500)
+  W.slash("bet 20000g")
+  eq("over the cap: not set", rolls(W)[1].bet, nil)
+  W.slash("bet 50g20s")
+  eq("joined amount", rolls(W)[1].bet, 502000)
+  W.sent = {}
+  W.slash("bet 5g bob")
+  eq("fix by first name replaces the bet", rolls(W)[1].bet, 50000)
+  ok("B: line sent", W.sentWith("B:")[1] ~= nil and W.sentWith("B:")[1]:find(":50000$") ~= nil)
+  W.slash("bet 6g carl")
+  eq("no roll with that name: nothing changed", rolls(W)[1].bet, 50000)
+  W.slash("bet 7g Bob Smith")
+  eq("full name works", rolls(W)[1].bet, 70000)
+end
+
+do -- B: lines: only the two players may change a bet
+  local W = newWorld()
+  W.login()
+  local t = 2000000000
+  W.addon(string.format("R:Carl Stone:MAGE:Dan Ivy:ROGUE:%d:2500", t), "Carl Stone")
+  W.addon(string.format("B:Carl Stone:Dan Ivy:%d:9999", t), "Bob Smith")
+  eq("outsider B: ignored", rolls(W)[1].bet, 2500)
+  W.addon(string.format("B:Carl Stone:Dan Ivy:%d:3000", t + 1), "Dan Ivy")
+  eq("player B: replaces the bet", rolls(W)[1].bet, 3000)
+  W.addon(string.format("B:Carl Stone:Dan Ivy:%d:%d", t, 10001 * 10000), "Dan Ivy")
+  eq("B: over the cap ignored", rolls(W)[1].bet, 3000)
+  W.addon(string.format("B:Carl Stone:Dan Ivy:%d:4000", t + 100), "Carl Stone")
+  eq("B: for an unseen roll adds it", rolls(W)[1].bet, 4000)
 end
 
 do -- 30-minute window, and an older record received later sitting on top

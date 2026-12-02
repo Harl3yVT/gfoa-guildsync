@@ -145,8 +145,9 @@ local function NoteDeath(unit)
     recentDeaths[#recentDeaths + 1] = { level = type(lvl) == "number" and lvl or nil, t = now }
 end
 
--- How many of n new kills count for World PvP. Each kill takes the oldest death seen in the last KILL_WINDOW seconds;
--- a victim LOW_LEVEL+ levels below us doesn't count. A kill with no death seen (or no level) counts: the game already
+-- How many of n new kills count for World PvP. Each kill takes the highest-level death seen in the last KILL_WINDOW
+-- seconds (we can't tell whose kill a death was, so when unsure the kill counts); a victim LOW_LEVEL+ levels below us
+-- doesn't count, so a kill is skipped only when every death seen was a low-level one. A kill with no death seen (or no level) counts: the game already
 -- gives no kill for grey players. UnitLevel -1 (skull) means far above us.
 local function CountWorldKills(n)
     local now = GetTime()
@@ -161,7 +162,12 @@ local function CountWorldKills(n)
     local myLevel = UnitLevel("player") or 0
     local counted = 0
     for _ = 1, n do
-        local d = table.remove(recentDeaths, 1)
+        local best, bestLevel = nil, nil
+        for i, d in ipairs(recentDeaths) do
+            local lv = (d.level == nil or d.level <= 0) and math.huge or d.level -- unknown / skull = far above us
+            if not best or lv > bestLevel then best, bestLevel = i, lv end
+        end
+        local d = best and table.remove(recentDeaths, best)
         if not (d and d.level and d.level > 0 and d.level <= myLevel - LOW_LEVEL) then counted = counted + 1 end
     end
     return counted
@@ -218,16 +224,19 @@ local function UpdateOwn()
     local kills = CurrentKills()
     local deaths = c.deaths or 0
 
-    local all = c.allKills or 0 -- GFoA: All Kills board (BGs included)
+    -- GFoA: All Kills board (BGs included). c.allKills stays nil until the first real (non-zero) reading: honor stats
+    -- often read 0 just after login, and a 0 base would turn the next good reading into "every kill this week".
+    local known = c.allKills ~= nil
+    local all = c.allKills or 0
     if c.weekId ~= wk then -- new week: re-baseline the weekly counters
         c.weekId = wk
         c.weekBase = kills
         c.dWeekBase = deaths
-        c.allWeekBase = all
+        c.allWeekBase = known and all or nil
     end
     if not c.weekBase then c.weekBase = kills end
     if not c.dWeekBase then c.dWeekBase = deaths end
-    if not c.allWeekBase or all < c.allWeekBase then c.allWeekBase = all end
+    if known and (not c.allWeekBase or all < c.allWeekBase) then c.allWeekBase = all end
     -- GFoA fix: a lower kill count (another character on this account-wide DB, or a bad read) used to lower the
     -- base, so the next normal reading counted the whole difference as this week's kills. Clamp at 0 instead.
     if deaths < c.dWeekBase then c.dWeekBase = deaths end
@@ -236,7 +245,7 @@ local function UpdateOwn()
     local m = {
         -- GFoA 0.4.0: total / weekly = All Kills (the numbers every guildmate's addon already sends);
         -- ow / owWeekly = World PvP (only 0.4.0+ clients send it, on the W: line)
-        total = all, weekly = math.max(0, all - c.allWeekBase),
+        total = all, weekly = known and math.max(0, all - c.allWeekBase) or 0,
         ow = kills, owWeekly = math.max(0, kills - c.weekBase), owWeek = wk,
         dTotal = deaths, dWeekly = deaths - c.dWeekBase,
         -- GFoA fix: Hidden Mode also hides your own saved entry (SavedVariables get uploaded to the guild Discord)
@@ -245,6 +254,10 @@ local function UpdateOwn()
     }
     local me = MyName()
     local first = UnitName("player")
+    local old = db.members[me]
+    if not known and old and old.week == wk then -- no reading yet: keep showing the last numbers, not 0
+        m.total, m.weekly = old.total or 0, old.weekly or 0
+    end
     if first and first ~= me then db.members[first] = nil end -- old first-name-only entry
     db.members[me] = m
     return m
@@ -565,6 +578,8 @@ local function RecordRoll(w, l, wc, lc, t, bet)
     return "new"
 end
 
+local MAX_BET = 10000 * 10000 -- 10,000g: /gpvp bet refuses more (a typo guard)
+
 local function SendRoll(d)
     if IsInGuild() then
         SendAddonMessage(PREFIX, string.format("R:%s:%s:%s:%s:%d:%.0f", d.w, d.wc or "", d.l, d.lc or "", d.t, d.bet or -1), "GUILD")
@@ -790,6 +805,22 @@ local function OnAddonMessage(prefix, text, channel, sender)
     local rw, rwc, rl, rlc, rt, rb = text:match("^R:([^:]+):(%u*):([^:]+):(%u*):(%d+):(-?%d+)$")
     if rw then
         if RecordRoll(rw, rl, rwc, rlc, tonumber(rt), tonumber(rb)) and Refresh then Refresh() end
+        return
+    end
+
+    -- GFoA: deathroll bet set by hand: B:winner:loser:time:bet (0.4.0+). Unlike R it may replace a known bet (fixing a
+    -- typo), so it is only taken from one of the two players.
+    local bw, bl, bt, bb = text:match("^B:([^:]+):([^:]+):(%d+):(%d+)$")
+    if bw then
+        bt, bb = tonumber(bt), tonumber(bb)
+        if (name == bw or name == bl) and bb > 0 and bb <= MAX_BET then
+            local hit = false
+            for _, d in ipairs(db.rolls or {}) do
+                if d.w == bw and d.l == bl and math.abs(d.t - bt) <= 5 then d.bet = bb; hit = true; break end
+            end
+            if not hit then RecordRoll(bw, bl, "", "", bt, bb) end
+            if Refresh then Refresh() end
+        end
         return
     end
 
@@ -2265,29 +2296,61 @@ SlashCmdList["GUILDPVPBOARD"] = function(msg)
         print("|cff33ff99GayFurriesLeaderboard:|r duel log cleared.")
         Refresh()
     elseif msg:match("^bet") then
-        -- GFoA: /gpvp bet 50g 20s - sets the bet of your newest deathroll that shows "?" (last 24 hours), for when the
-        -- trade wasn't picked up. Either player can do it; it is sent to the guild like a traded bet.
-        local g = tonumber(msg:match("(%d+)%s*g")) or tonumber(msg:match("^bet%s+(%d+)%s*$"))
-        local s = tonumber(msg:match("(%d+)%s*s"))
-        local cp = tonumber(msg:match("(%d+)%s*c%s*$"))
+        -- GFoA: /gpvp bet 50g 20s [name] - sets the bet of a deathroll of yours from the last 24 hours, for when the
+        -- trade wasn't picked up. Without a name: your newest roll that shows "?". With a name: your newest roll
+        -- with that player, even if it has a bet (to fix a wrong one). Either player can do it; it is sent to the
+        -- guild (R for older clients, B so a fix replaces the old number).
+        local amountParts, nameParts = {}, {}
+        for tok in msg:gsub("^bet", ""):gmatch("%S+") do
+            if tok:match("^%d[%dgscGSC]*$") or tok:match("^[gscGSC]$") then
+                amountParts[#amountParts + 1] = tok
+            else
+                nameParts[#nameParts + 1] = tok
+            end
+        end
+        local who = #nameParts > 0 and table.concat(nameParts, " ") or nil
+        local amount = table.concat(amountParts, " "):lower()
+        local g = tonumber(amount:match("(%d+)%s*g")) or tonumber(amount:match("^%s*(%d+)%s*$"))
+        local s = tonumber(amount:match("(%d+)%s*s"))
+        local cp = tonumber(amount:match("(%d+)%s*c"))
         local copper = (g or 0) * 10000 + (s or 0) * 100 + (cp or 0)
         if copper <= 0 then
             print("|cff33ff99GayFurriesLeaderboard:|r usage: /gpvp bet 50g (or 50g 20s): sets the bet on your newest"
-                .. " deathroll that shows ?")
+                .. " deathroll that shows ?. Add a name (/gpvp bet 50g Bob) to set or fix the bet with that player.")
+            return
+        end
+        if copper > MAX_BET then
+            print("|cff33ff99GayFurriesLeaderboard:|r that bet is over " .. CoinText(MAX_BET) .. "; not set.")
             return
         end
         local me, now = MyName(), GetServerTime()
+        local lwho = who and who:lower()
+        local function isWho(n)
+            if not lwho or not n then return false end
+            n = n:lower()
+            return n == lwho or n:match("^(%S+)") == lwho
+        end
         for _, d in ipairs(db.rolls or {}) do
-            if not d.bet and (d.w == me or d.l == me) and now - d.t <= 86400 then
+            local mine = (d.w == me or d.l == me) and now - d.t <= 86400
+            local other = d.w == me and d.l or d.w
+            if mine and ((who and isWho(other)) or (not who and not d.bet)) then
+                local fixed = d.bet ~= nil
                 d.bet = copper
                 SendRoll(d)
-                print("|cff33ff99GayFurriesLeaderboard:|r deathroll bet set: " .. CoinText(copper) .. " (" .. d.w
-                    .. " beat " .. d.l .. ")")
+                if IsInGuild() then
+                    SendAddonMessage(PREFIX, string.format("B:%s:%s:%d:%.0f", d.w, d.l, d.t, copper), "GUILD")
+                end
+                print("|cff33ff99GayFurriesLeaderboard:|r deathroll bet " .. (fixed and "changed to " or "set: ")
+                    .. CoinText(copper) .. " (" .. d.w .. " beat " .. d.l .. ")")
                 Refresh()
                 return
             end
         end
-        print("|cff33ff99GayFurriesLeaderboard:|r no deathroll of yours from the last 24 hours is missing its bet.")
+        if who then
+            print("|cff33ff99GayFurriesLeaderboard:|r no deathroll of yours with " .. who .. " in the last 24 hours.")
+        else
+            print("|cff33ff99GayFurriesLeaderboard:|r no deathroll of yours from the last 24 hours is missing its bet.")
+        end
     elseif msg == "clearrolls" then
         db.rolls = {}
         print("|cff33ff99GayFurriesLeaderboard:|r deathroll history cleared.")
