@@ -16,7 +16,8 @@ SavedVariables. It never acts for you.
 - **Guild window** (`/gfoa guild`): class colours, filters (online, class, role, level, search), alts grouped under
   their main.
 - **Guild leaderboard, bundled** (by Sephya, with permission): the Gay Furries of Azeroth Leaderboard installs with
-  this download. PvP kills, deaths, gold, duels and deathrolls in its own window (`/gpvp`), or in the guild window's
+  this download. World PvP kills, all kills (BGs included), deaths, gold, duels and deathrolls in its own window
+  (`/gpvp`), or in the guild window's
   "Leaderboards" view. Already had it installed? Your stats and settings carry over.
 - **Full names**: characters show as "First Surname" everywhere.
 - **Alts everywhere**: "X is Y's alt" on player tooltips and guild window rows.

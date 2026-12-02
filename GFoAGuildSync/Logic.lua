@@ -1043,7 +1043,7 @@ end
 -- Board picker order. field: member field; weekly: only counts in the current week; total: the all-time field shown
 -- next to the week on the same board (rank by either one); log: built from that list.
 L.LB_BOARDS = {
-  { key = "pvp", text = "PvP kills", field = "weekly", total = "total", weekly = true },
+  { key = "pvp", text = "PvP kills", field = "weekly", total = "total", weekly = true, pvp = true },
   { key = "deaths", text = "Deaths", field = "dWeekly", total = "dTotal", weekly = true },
   { key = "gold", text = "Gold", field = "gold" },
   { key = "duels", text = "Duels", log = "duels" },
@@ -1057,12 +1057,22 @@ L.LB_BOARDS = {
 L.LB_BOARD = {}
 for _, b in ipairs(L.LB_BOARDS) do L.LB_BOARD[b.key] = b end
 -- The 1.6.0 single-number boards, still accepted (not in the picker).
-L.LB_BOARD.pvpWeek = { key = "pvpWeek", text = "PvP week", field = "weekly", weekly = true }
-L.LB_BOARD.pvpTotal = { key = "pvpTotal", text = "PvP total", field = "total" }
+L.LB_BOARD.pvpWeek = { key = "pvpWeek", text = "PvP week", field = "weekly", weekly = true, pvp = true }
+L.LB_BOARD.pvpTotal = { key = "pvpTotal", text = "PvP total", field = "total", pvp = true }
 L.LB_BOARD.deathsWeek = { key = "deathsWeek", text = "Deaths week", field = "dWeekly", weekly = true }
 L.LB_BOARD.deathsTotal = { key = "deathsTotal", text = "Deaths total", field = "dTotal" }
 
 local function lbNum(v) return type(v) == "number" and v or 0 end
+
+-- PvP kills for one member: (this week, total). Leaderboard 0.4.0+ sends World PvP in ow / owWeekly / owWeek and
+-- turned total / weekly into All Kills (BGs included); older versions send their world counter in total / weekly.
+-- The PvP boards show World PvP either way.
+function L.lbPvpKills(m, week)
+  if type(m.ow) == "number" then
+    return (m.owWeek == week) and lbNum(m.owWeekly) or 0, m.ow
+  end
+  return (m.week == week) and lbNum(m.weekly) or 0, lbNum(m.total)
+end
 
 -- Rows for one board: { rank, name, class, value, week?, total?, wins?, losses?, net? }, best first. value is the
 -- number the board ranks by: kills / deaths / copper; duels: wins (ties: fewer losses); deathrolls: net copper (ties:
@@ -1108,10 +1118,15 @@ function L.leaderboardRows(db, board, now, by, keep)
       if type(name) == "string" and name ~= "" and type(m) == "table" then
         local v = lbNum(m[cfg.field])
         if cfg.weekly and m.week ~= week then v = 0 end   -- a stale week counts as 0
+        local pvpWeek, pvpTotal
+        if cfg.pvp then
+          pvpWeek, pvpTotal = L.lbPvpKills(m, week)
+          v = cfg.field == "total" and pvpTotal or pvpWeek
+        end
         if not (board == "gold" and (type(m.gold) ~= "number" or m.gold < 0)) then   -- hidden gold: left out
           local r = { name = name, class = memberClass(name) or "", value = v }
           if cfg.total then
-            r.week, r.total = v, lbNum(m[cfg.total])
+            r.week, r.total = v, cfg.pvp and pvpTotal or lbNum(m[cfg.total])
             if by == "total" then r.value = r.total end
           end
           table.insert(rows, r)
